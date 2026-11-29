@@ -1,4 +1,4 @@
-// Rubik's Cube solver — from-scratch Kociemba two-phase search.
+// Rubik's Cube solver — from-scratch Kociemba two-phase search, round 2.
 //
 // Design (my own implementation, written from algorithmic knowledge):
 //  * Cubie state: corner permutation/orientation (8) + edge permutation/orientation (12).
@@ -9,9 +9,16 @@
 //  * Both phases are IDA* (iterative deepening A*) over pruning tables built at
 //    runtime by breadth-first search from the solved state. All tables are
 //    derived at startup from the move tables below — nothing is shipped.
-//  * The search is run from all 24 cube rotations (and the inverse state),
-//    keeping the shortest solution found. Work is budgeted by fixed node
-//    counts, never by the wall clock, so two runs are byte-identical.
+//  * Round 2 (near-optimal search): phase 1 is enumerated EXHAUSTIVELY to each
+//    depth (up to a fixed node cap) instead of taking the first few solutions;
+//    every phase-1 solution is ranked by its exact phase-2 lower bound and the
+//    most promising are solved with an OPTIMAL phase 2, made cheap by an exact
+//    phase-2 table (every G1 state within 7 moves of solved, built by BFS).
+//    Pre-moves (one quarter turn on each face, both directions) solve the
+//    pre-moved cube and prepend the pre-move, reaching solutions one effective
+//    phase-1 depth deeper. The search runs from all 24 cube rotations (and the
+//    inverse state), keeping the shortest solution found. Work is budgeted by
+//    fixed node counts, never by the wall clock, so two runs are byte-identical.
 //  * Move strings use the half-turn metric: U, U2, U' each count one move.
 //
 // Input:  /input/<id>/cube.txt (54 letters, Kociemba order U,R,F,D,L,B), or
@@ -287,6 +294,50 @@ function buildTables() {
   EP_SP_PRUN = buildPrunePair(EP_MOVE, SP_MOVE, NEP, NSP, 10);
   FLIP_SC_PRUN = buildPrunePair(FLIP_MOVE, SLICE_COMB_MOVE, NFLIP, 495, 18);
   TWIST_SC_PRUN = buildPrunePair(TWIST_MOVE, SLICE_COMB_MOVE, NTWIST, 495, 18);
+  buildP2T();
+}
+
+// ---------- Exact phase-2 table ----------
+// Every G1 state within P2T_DEPTH G1-moves of solved, with the move sequence
+// that reaches it FROM solved, packed base-11 (digit k+1 = phase-2 move k).
+// Key: (cp*40320 + ep)*24 + sp. Built once by breadth-first search, so the
+// first visit to a state is its shortest sequence. The phase-2 search uses
+// it to finish exactly whenever the remaining depth is <= P2T_DEPTH: one map
+// lookup replaces a whole subtree, and the stored sequence is inverted
+// (reversed, each move inverted) to get the moves that solve the state.
+const P2T_DEPTH = 7;
+const P2_INV = [2, 1, 0, 5, 4, 3, 6, 7, 8, 9]; // inverse of a phase-2 move index
+let P2T = null;
+function buildP2T() {
+  P2T = new Map();
+  P2T.set(0, 0);
+  const P2F = [0, 0, 0, 3, 3, 3, 1, 4, 2, 5]; // face of phase-2 move k
+  const qCp = [0]; const qEp = [0]; const qSp = [0]; const qSeq = [0];
+  let head = 0;
+  while (head < qCp.length) {
+    const cp = qCp[head]; const ep = qEp[head]; const sp = qSp[head]; const seq = qSeq[head];
+    head++;
+    let len = 0; let s = seq;
+    while (s > 0) { len++; s = (s / 11) | 0; }
+    if (len >= P2T_DEPTH) continue;
+    let lastF = -1; let secondF = -1;
+    if (len > 0) {
+      let t = seq; lastF = P2F[(t % 11) - 1]; t = (t / 11) | 0;
+      if (t > 0) secondF = P2F[(t % 11) - 1];
+    }
+    for (let k = 0; k < 10; k++) {
+      const f = P2F[k];
+      if (f === lastF) continue;
+      if (f === OPP[lastF] && f === secondF) continue;
+      const ncp = CP_MOVE[cp * 10 + k]; const nep = EP_MOVE[ep * 10 + k]; const nsp = SP_MOVE[sp * 10 + k];
+      const key = (ncp * 40320 + nep) * 24 + nsp;
+      if (!P2T.has(key)) {
+        const ns = seq * 11 + (k + 1);
+        P2T.set(key, ns);
+        qCp.push(ncp); qEp.push(nep); qSp.push(nsp); qSeq.push(ns);
+      }
+    }
+  }
 }
 
 // Breadth-first pruning over a pair of coordinates (a, b) with nMoves moves:
@@ -348,10 +399,28 @@ function p1DFS(t, f, s, depth, maxDepth, lastFace, secondLast, path, sols, cap, 
 }
 
 // Phase-2 depth-first search to an exact depth. Returns the move array or null.
+// When the remaining depth is within the exact table, one lookup settles the
+// node: the table knows the exact distance of the state (or that it is
+// further than the table reaches), so no subtree is explored at all.
 function p2DFS(cp, ep, sp, depth, maxDepth, lastFace, secondLast, path, budget) {
   if (++budget.used > budget.max) throw BUDGET_OUT;
-  if (depth === maxDepth) return (cp === 0 && ep === 0 && sp === 0) ? path.slice(0, depth) : null;
   const rem = maxDepth - depth;
+  if (rem <= P2T_DEPTH) {
+    const seq = P2T.get((cp * 40320 + ep) * 24 + sp);
+    if (seq === undefined) return null;
+    let len = 0; let s = seq;
+    while (s > 0) { len++; s = (s / 11) | 0; }
+    if (len > rem) return null;
+    // The table stores the sequence FROM solved; invert it (the stored
+    // digits come out last-move-first, so reversing them both reverses the
+    // order and, with each move inverted, gives the solving sequence).
+    const digs = [];
+    s = seq;
+    while (s > 0) { digs.push((s % 11) - 1); s = (s / 11) | 0; }
+    for (let i = 0; i < len; i++) path[depth + i] = P2MOVES[P2_INV[digs[i]]];
+    return path.slice(0, depth + len);
+  }
+  if (depth === maxDepth) return (cp === 0 && ep === 0 && sp === 0) ? path.slice(0, depth) : null;
   let h = CP_SP_PRUN[cp * 24 + sp];
   const he = EP_SP_PRUN[ep * 24 + sp];
   if (he > h) h = he;
@@ -385,23 +454,27 @@ function p2Solve(cp, ep, sp, maxD2, budget, lastFace, secondLast) {
 }
 
 // Solve one oriented cube state (cubie arrays) within the given node budget
-// (a per-view budget object {used, max}). Returns the shortest two-phase
-// solution found, or null. The budget is shared by the phase-1 enumeration
-// and the phase-2 calls, with a per-call cap so one fruitless search cannot
-// eat the whole view: the caller temporarily lowers budget.max, the search
-// throws BUDGET_OUT at the cap, and the caller restores it.
-function solveView(cp0, co0, ep0, eo0, budget, maxD1, solsPerDepth, p1Cap, p2Cap) {
+// (a per-view budget object {used, max}). bestLen is the length of the best
+// solution found so far anywhere (99 if none): only totals below it are
+// worth pursuing, and the search tightens as it improves. Returns the
+// shortest two-phase solution found, or null.
+// Unlike a first-few-candidates search, this enumerates phase 1 exhaustively
+// to each depth (up to the node cap), evaluates EVERY phase-1 solution by its
+// exact phase-2 lower bound, and runs the (table-assisted, optimal) phase-2
+// search on the most promising candidates first.
+function solveView(cp0, co0, ep0, eo0, budget, maxD1, solsPerDepth, p1Cap, p2Cap, bestLen) {
   const t0 = twistOf(co0); const f0 = flipOf(eo0); const s0 = sliceOf(ep0);
   const sc0 = (s0 / 24) | 0;
   let lb1 = FLIP_SC_PRUN[f0 * 495 + sc0];
   const ht0 = TWIST_SC_PRUN[t0 * 495 + sc0];
   if (ht0 > lb1) lb1 = ht0;
   let best = null;
+  let bestL = bestLen;
   const path = new Array(24);
   const cp = new Array(8); const co = new Array(8);
   const ep = new Array(12); const eo = new Array(12);
   for (let d1 = lb1; d1 <= maxD1; d1++) {
-    if (best !== null && d1 >= best.length) break;
+    if (d1 >= bestL) break;
     if (budget.used >= budget.max) return best;
     const sols = [];
     const savedMax = budget.max;
@@ -413,6 +486,7 @@ function solveView(cp0, co0, ep0, eo0, budget, maxD1, solsPerDepth, p1Cap, p2Cap
     // Rank this depth's phase-1 solutions by their phase-2 lower bound and
     // try the most promising first: a solution whose phase-2 lower bound is
     // already too big can never improve the best total.
+    const p2Start = budget.used;
     const cands = [];
     for (let si = 0; si < sols.length; si++) {
       const s1 = sols[si];
@@ -423,13 +497,17 @@ function solveView(cp0, co0, ep0, eo0, budget, maxD1, solsPerDepth, p1Cap, p2Cap
       let lb2 = CP_SP_PRUN[c * 24 + sp];
       const he2 = EP_SP_PRUN[e * 24 + sp];
       if (he2 > lb2) lb2 = he2;
+      if (d1 + lb2 >= bestL) continue;
       cands.push({ s1, c, e, sp, lb2, lastF: (s1[s1.length - 1] / 3) | 0, secondF: s1.length > 1 ? ((s1[s1.length - 2] / 3) | 0) : -1 });
     }
     cands.sort((a, b) => a.lb2 - b.lb2);
     for (let ci = 0; ci < cands.length; ci++) {
+      if (budget.used - p2Start > P2_DEPTH_CAP) break;
       const cd = cands[ci];
-      let maxD2 = best === null ? 16 : best.length - 1 - d1;
-      if (maxD2 > 16) maxD2 = 16;
+      // Phase 2 never needs more than 14 moves for a useful candidate: a
+      // longer phase 2 cannot beat the best total once one is known, and
+      // before any is known a 14-move phase 2 already seeds a total.
+      const maxD2 = Math.min(bestL - 1 - d1, 14);
       if (cd.lb2 > maxD2) continue;
       let s2 = null;
       const savedMax2 = budget.max;
@@ -439,7 +517,7 @@ function solveView(cp0, co0, ep0, eo0, budget, maxD1, solsPerDepth, p1Cap, p2Cap
       budget.max = savedMax2;
       if (s2 !== null) {
         const total = simplifyMoves(cd.s1.concat(s2));
-        if (best === null || total.length < best.length) best = total;
+        if (total.length < bestL) { best = total; bestL = total.length; }
       }
       if (budget.used >= budget.max) return best;
     }
@@ -587,12 +665,26 @@ function simplifyMoves(moves) {
 
 // ---------- Per-cube driver ----------
 // Node budgets are fixed counts (deterministic). The cube's total budget is
-// shared across the 48 views (original, inverse, 24 rotations x normal/inverse),
-// each view capped so one hard orientation cannot eat the whole cube.
-const NODES_PER_CUBE = 150000000;
+// shared across the 48 views (original, inverse, 24 rotations x normal/inverse)
+// plus the pre-move variants, each view capped so one hard orientation cannot
+// eat the whole cube. No wall clock is ever read.
+const NODES_PER_CUBE = 70000000;
 const VIEW_CAP_MAIN = 12000000;
+const VIEW_CAP_INV = 12000000;
 const VIEW_CAP_ROT = 3000000;
+const PRE_CAP = 1000000;
+const MAXD1 = 12;
+const SOLS_PER_DEPTH = 3000;
+const P1_CAP_MAIN = 2000000;
+const P1_CAP_ROT = 2000000;
+const P2_CAP = 1000000;
+const P2_DEPTH_CAP = 5000000; // max phase-2 nodes spent at one depth per view
 const STOP_LEN = 18; // stop trying new views once a solution this short is found
+// Pre-moves: one quarter turn on each face, both directions. Solving the
+// pre-moved cube and prepending the pre-move reaches solutions whose first
+// move is that turn with one extra effective phase-1 depth, without paying
+// for a full depth-13 enumeration.
+const PRE_MOVES = [0, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17];
 
 function solveCube(cp0, co0, ep0, eo0) {
   const total = { used: 0, max: NODES_PER_CUBE };
@@ -606,20 +698,30 @@ function solveCube(cp0, co0, ep0, eo0) {
     if (!isSolved(cp, co, ep, eo)) return;
     if (best === null || s.length < best.length) best = s;
   };
-  const runView = (cp, co, ep, eo, cap, unrotate) => {
+  const bestLen = () => (best === null ? 22 : best.length); // before any solution is known, only totals below 22 are worth pursuing
+  const runView = (cp, co, ep, eo, cap, maxD1, p1Cap, unrotate) => {
     if (total.used >= total.max) return;
     if (best !== null && best.length <= STOP_LEN) return;
     const vb = { used: 0, max: Math.min(cap, total.max - total.used) };
     let s = null;
-    try { s = solveView(cp, co, ep, eo, vb, 12, 150, 400000, 1000000); }
+    try { s = solveView(cp, co, ep, eo, vb, maxD1, SOLS_PER_DEPTH, p1Cap, P2_CAP, bestLen()); }
     catch (e) { if (e !== BUDGET_OUT) throw e; }
     total.used += vb.used;
     if (s !== null) consider(unrotate ? unrotate(s) : s);
   };
-  runView(cp0, co0, ep0, eo0, VIEW_CAP_MAIN, null);
+  runView(cp0, co0, ep0, eo0, VIEW_CAP_MAIN, MAXD1, P1_CAP_MAIN, null);
   if (best === null || best.length > STOP_LEN) {
     const inv = invertState(cp0, co0, ep0, eo0);
-    runView(inv[0], inv[1], inv[2], inv[3], VIEW_CAP_MAIN, (s) => invertMoves(s));
+    runView(inv[0], inv[1], inv[2], inv[3], VIEW_CAP_INV, MAXD1, P1_CAP_MAIN, (s) => invertMoves(s));
+  }
+  // Pre-move variants on the main orientation: solve P(cube), prepend P.
+  for (let pi = 0; pi < PRE_MOVES.length; pi++) {
+    if (total.used >= total.max) break;
+    if (best !== null && best.length <= STOP_LEN) break;
+    const pm = PRE_MOVES[pi];
+    const cp = cp0.slice(); const co = co0.slice(); const ep = ep0.slice(); const eo = eo0.slice();
+    applyMove(cp, co, ep, eo, pm);
+    runView(cp, co, ep, eo, PRE_CAP, MAXD1, PRE_CAP, (s) => [pm].concat(s));
   }
   for (let r = 1; r < ROTATIONS.length; r++) {
     if (total.used >= total.max) break;
@@ -627,11 +729,20 @@ function solveCube(cp0, co0, ep0, eo0) {
     const rs = rotateState(cp0, co0, ep0, eo0, ROTATIONS[r]);
     if (rs === null) continue;
     const rotIdx = r;
-    runView(rs[0], rs[1], rs[2], rs[3], VIEW_CAP_ROT, (s) => unrotateMoves(s, rotIdx));
+    runView(rs[0], rs[1], rs[2], rs[3], VIEW_CAP_ROT, MAXD1, P1_CAP_ROT, (s) => unrotateMoves(s, rotIdx));
     if (best === null || best.length > STOP_LEN) {
       const inv = invertState(rs[0], rs[1], rs[2], rs[3]);
-      runView(inv[0], inv[1], inv[2], inv[3], VIEW_CAP_ROT, (s) => unrotateMoves(invertMoves(s), rotIdx));
+      runView(inv[0], inv[1], inv[2], inv[3], VIEW_CAP_ROT, MAXD1, P1_CAP_ROT, (s) => unrotateMoves(invertMoves(s), rotIdx));
     }
+  }
+  if (best === null) {
+    // Fallback: guarantee an answer even if no view beat the 22 target.
+    // Re-run the main view with no total cap and a small extra budget.
+    const vb = { used: 0, max: 5000000 };
+    let s = null;
+    try { s = solveView(cp0, co0, ep0, eo0, vb, MAXD1, SOLS_PER_DEPTH, P1_CAP_MAIN, P2_CAP, 99); }
+    catch (e) { if (e !== BUDGET_OUT) throw e; }
+    if (s !== null) consider(s);
   }
   return best;
 }
